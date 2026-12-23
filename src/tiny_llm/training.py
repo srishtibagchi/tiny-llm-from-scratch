@@ -92,23 +92,42 @@ def train_step(
     return loss.item()
 
 
+def top_p_probabilities(logits: Tensor, temperature: float = 1.0, top_p: float = 1.0) -> Tensor:
+    """Next-token distribution after temperature scaling and nucleus (top-p) filtering."""
+    if not math.isfinite(temperature) or temperature <= 0 or not 0 < top_p <= 1:
+        raise ValueError("Expected a finite positive temperature and 0 < top_p <= 1")
+    probs = softmax(logits / temperature)
+    sorted_probs, order = probs.sort(descending=True)
+    # Keep a token if the more likely tokens before it have not yet reached top_p, so the top token always survives.
+    keep = sorted_probs.cumsum(-1) - sorted_probs < top_p
+    nucleus = torch.zeros_like(probs).scatter(-1, order, sorted_probs * keep)
+    return nucleus / nucleus.sum(-1, keepdim=True)
+
+
 @torch.no_grad()
 def generate(
     model: TransformerLM, prompt_ids: list[int], max_new_tokens: int,
-    *, temperature: float = 1.0, generator: torch.Generator | None = None,
+    *, temperature: float = 1.0, top_p: float = 1.0, eos_token_id: int | None = None,
+    generator: torch.Generator | None = None,
 ) -> list[int]:
-    """Return only the newly sampled IDs; set temperature to zero for greedy decoding."""
+    """Return only the newly sampled IDs, ending early after `eos_token_id`.
+
+    A temperature of zero means greedy decoding; otherwise sample from the top-p nucleus.
+    """
     if (not prompt_ids or max_new_tokens < 0 or not math.isfinite(temperature) or temperature < 0
-            or any(not 0 <= idx < model.vocab_size for idx in prompt_ids)):
-        raise ValueError("Expected valid prompt IDs, a nonnegative token count, and a finite nonnegative temperature")
+            or not 0 < top_p <= 1 or any(not 0 <= idx < model.vocab_size for idx in prompt_ids)):
+        raise ValueError("Expected valid prompt IDs, a nonnegative token count, a finite nonnegative "
+                         "temperature, and 0 < top_p <= 1")
     device = next(model.parameters()).device
     ids = list(prompt_ids)
     for _ in range(max_new_tokens):
         context = torch.tensor(ids[-model.context_length:], device=device).unsqueeze(0)
         logits = model(context)[0, -1]
         if temperature == 0:
-            token = logits.argmax()
+            token = logits.argmax().item()
         else:
-            token = torch.multinomial(softmax((logits - logits.max()) / temperature), 1, generator=generator)
-        ids.append(token.item())
+            token = torch.multinomial(top_p_probabilities(logits, temperature, top_p), 1, generator=generator).item()
+        ids.append(token)
+        if token == eos_token_id:
+            break
     return ids[len(prompt_ids):]
